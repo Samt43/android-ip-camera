@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
@@ -49,6 +50,8 @@ class StreamingServerHelper(
     private val onClientDisconnected: () -> Unit = {},
     private val onControlCommand: (String, String) -> Unit = { _, _ -> }
 ) {
+    private val TAG = "StreamingServerHelper"
+
     data class Client(
         val socket: Socket,
         val outputStream: OutputStream,
@@ -176,121 +179,149 @@ class StreamingServerHelper(
               serverJob = CoroutineScope(Dispatchers.IO).launch {
               try {
                   val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-                  val secureStorage = SecureStorage(context)
-                  val certificatePath = prefs.getString("certificate_path", null)
+                  val useHttps = prefs.getBoolean("use_https", true)
+                  val bindAddress = InetAddress.getByName("0.0.0.0")
 
-                  val rawPassword = secureStorage.getSecureString(SecureStorage.KEY_CERT_PASSWORD, null)
-                  val certificatePassword = rawPassword?.let {
-                      if (it.isEmpty()) null else it.toCharArray()
-                  }
+                  if (useHttps) {
+                      val secureStorage = SecureStorage(context)
+                      val certificatePath = prefs.getString("certificate_path", null)
 
-                  // Certificate setup required - no defaults
-                  var finalCertificatePath = certificatePath
-                  var finalCertificatePassword = certificatePassword
+                      val rawPassword = secureStorage.getSecureString(SecureStorage.KEY_CERT_PASSWORD, null)
+                      val certificatePassword = rawPassword?.let {
+                          if (it.isEmpty()) null else it.toCharArray()
+                      }
 
-                  if (certificatePath == null) {
-                      // Use personal certificate from assets - requires password configuration
-                      try {
-                          val personalCertFile = File(context.filesDir, "personal_certificate.p12")
-                          if (!personalCertFile.exists()) {
-                              // Try to copy from assets first
-                              try {
-                                  context.assets.open("personal_certificate.p12").use { input ->
-                                      personalCertFile.outputStream().use { output ->
-                                          input.copyTo(output)
+                      // Certificate setup required - no defaults
+                      var finalCertificatePath = certificatePath
+                      var finalCertificatePassword = certificatePassword
+
+                      if (certificatePath == null) {
+                          // Use personal certificate from assets - requires password configuration
+                          try {
+                              val personalCertFile = File(context.filesDir, "personal_certificate.p12")
+                              if (!personalCertFile.exists()) {
+                                  // Try to copy from assets first
+                                  try {
+                                      context.assets.open("personal_certificate.p12").use { input ->
+                                          personalCertFile.outputStream().use { output ->
+                                              input.copyTo(output)
+                                          }
                                       }
+                                  } catch (assetException: Exception) {
+                                      // Certificate not in assets - provide helpful error
+                                      Handler(Looper.getMainLooper()).post {
+                                          onLog("Certificate not found.")
+                                          Toast.makeText(context,
+                                              "Certificate missing, reset app to generate a new certificate",
+                                              Toast.LENGTH_LONG).show()
+                                      }
+                                      return@launch
                                   }
-                              } catch (assetException: Exception) {
-                                  // Certificate not in assets - provide helpful error
+                              }
+                              finalCertificatePath = personalCertFile.absolutePath
+
+                              // Require certificate password to be configured
+                              if (finalCertificatePassword == null) {
+                                  return@launch
+                              }
+
+                          } catch (e: Exception) {
+                              Handler(Looper.getMainLooper()).post {
+                                  onLog("ERROR: Could not load certificate: ${e.message}")
+                                  Toast.makeText(context, "Certificate error, check certificate file and password in Settings", Toast.LENGTH_LONG).show()
+                              }
+                              return@launch
+                          }
+                      }
+
+                      serverSocket = try {
+                          // Determine which certificate file to use
+                          val certFile = if (certificatePath != null) {
+                              // Custom certificate - copy from URI to local file
+                              val uri = certificatePath.toUri()
+                              val privateFile = File(context.filesDir, "certificate.p12")
+                              if (privateFile.exists()) privateFile.delete()
+                              context.contentResolver.openInputStream(uri)?.use { input ->
+                                  privateFile.outputStream().use { output ->
+                                      input.copyTo(output)
+                                  }
+                              } ?: throw IOException("Failed to open certificate file")
+                              privateFile
+                          } else {
+                              // Personal certificate
+                              File(finalCertificatePath!!)
+                          }
+
+                          certFile.inputStream().use { inputStream ->
+                              try {
+                                  val keyStore = KeyStore.getInstance("PKCS12")
+                                  keyStore.load(inputStream, finalCertificatePassword)
+                                  val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+                                  keyManagerFactory.init(keyStore, finalCertificatePassword)
+
+                                  // Try TLSv1.3, fallback to TLS (which selects the best available)
+                                  val sslContext = try {
+                                      SSLContext.getInstance("TLSv1.3")
+                                  } catch (e: Exception) {
+                                      Log.w(TAG, "TLSv1.3 not available, falling back to TLS", e)
+                                      SSLContext.getInstance("TLS")
+                                  }
+
+                                  sslContext.init(keyManagerFactory.keyManagers, null, null)
+                                  val sslServerSocketFactory = sslContext.serverSocketFactory
+                                  (sslServerSocketFactory.createServerSocket(streamPort, 50, bindAddress) as SSLServerSocket).apply {
+                                      reuseAddress = true
+
+                                      // Enable TLSv1.3 and TLSv1.2 if available
+                                      val supportedProtocols = supportedProtocols.toList()
+                                      val protocolsToEnable = mutableListOf<String>()
+                                      if (supportedProtocols.contains("TLSv1.3")) protocolsToEnable.add("TLSv1.3")
+                                      if (supportedProtocols.contains("TLSv1.2")) protocolsToEnable.add("TLSv1.2")
+
+                                      if (protocolsToEnable.isNotEmpty()) {
+                                          enabledProtocols = protocolsToEnable.toTypedArray()
+                                      }
+
+                                      enabledCipherSuites = arrayOf(
+                                          "TLS_AES_256_GCM_SHA384",
+                                          "TLS_AES_128_GCM_SHA256",
+                                          "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                                          "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+                                      )
+                                      soTimeout = 30000
+                                  }
+                              } catch (keystoreException: Exception) {
                                   Handler(Looper.getMainLooper()).post {
-                                      onLog("Certificate not found.")
-                                      Toast.makeText(context,
-                                          "Certificate missing, reset app to generate a new certificate",
-                                          Toast.LENGTH_LONG).show()
+                                      onLog("Certificate loading failed: ${keystoreException.message}")
+                                      val errorMsg = when {
+                                          keystoreException.message?.contains("password") == true ->
+                                              "Certificate password is incorrect, check Settings > Advanced Security"
+                                          keystoreException.message?.contains("keystore") == true ->
+                                              "Certificate file is corrupted or invalid, regenerate with setup.bat"
+                                          else ->
+                                              "Certificate error: ${keystoreException.message}"
+                                      }
+                                      Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
                                   }
                                   return@launch
                               }
                           }
-                          finalCertificatePath = personalCertFile.absolutePath
-
-                          // Require certificate password to be configured
-                          if (finalCertificatePassword == null) {
-                              return@launch
-                          }
-
                       } catch (e: Exception) {
                           Handler(Looper.getMainLooper()).post {
-                              onLog("ERROR: Could not load certificate: ${e.message}")
-                              Toast.makeText(context, "Certificate error, check certificate file and password in Settings", Toast.LENGTH_LONG).show()
+                              onLog("CRITICAL: Failed to create HTTPS server: ${e.message}")
+                              Toast.makeText(context, "Failed to start secure HTTPS server: ${e.message}", Toast.LENGTH_LONG).show()
                           }
                           return@launch
                       }
+                  } else {
+                      // HTTP Only
+                      serverSocket = ServerSocket(streamPort, 50, bindAddress).apply {
+                          reuseAddress = true
+                          soTimeout = 30000
+                      }
                   }
 
-                  val bindAddress = InetAddress.getByName("0.0.0.0")
-
-                  serverSocket = try {
-                      // Determine which certificate file to use
-                      val certFile = if (certificatePath != null) {
-                          // Custom certificate - copy from URI to local file
-                          val uri = certificatePath.toUri()
-                          val privateFile = File(context.filesDir, "certificate.p12")
-                          if (privateFile.exists()) privateFile.delete()
-                          context.contentResolver.openInputStream(uri)?.use { input ->
-                              privateFile.outputStream().use { output ->
-                                  input.copyTo(output)
-                              }
-                          } ?: throw IOException("Failed to open certificate file")
-                          privateFile
-                      } else {
-                          // Personal certificate
-                          File(finalCertificatePath!!)
-                      }
-
-                      certFile.inputStream().use { inputStream ->
-                          try {
-                              val keyStore = KeyStore.getInstance("PKCS12")
-                              keyStore.load(inputStream, finalCertificatePassword)
-                              val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-                              keyManagerFactory.init(keyStore, finalCertificatePassword)
-                              val sslContext = SSLContext.getInstance("TLSv1.3")
-                              sslContext.init(keyManagerFactory.keyManagers, null, null)
-                              val sslServerSocketFactory = sslContext.serverSocketFactory
-                              (sslServerSocketFactory.createServerSocket(streamPort, 50, bindAddress) as SSLServerSocket).apply {
-                                  reuseAddress = true
-                                  enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
-                                  enabledCipherSuites = arrayOf(
-                                      "TLS_AES_256_GCM_SHA384",
-                                      "TLS_AES_128_GCM_SHA256",
-                                      "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-                                      "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
-                                  )
-                                  soTimeout = 30000
-                              }
-                          } catch (keystoreException: Exception) {
-                              Handler(Looper.getMainLooper()).post {
-                                  onLog("Certificate loading failed: ${keystoreException.message}")
-                                  val errorMsg = when {
-                                      keystoreException.message?.contains("password") == true ->
-                                          "Certificate password is incorrect, check Settings > Advanced Security"
-                                      keystoreException.message?.contains("keystore") == true ->
-                                          "Certificate file is corrupted or invalid, regenerate with setup.bat"
-                                      else ->
-                                          "Certificate error: ${keystoreException.message}"
-                                  }
-                                  Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
-                              }
-                              return@launch
-                          }
-                      }
-                  } catch (e: Exception) {
-                      Handler(Looper.getMainLooper()).post {
-                          onLog("CRITICAL: Failed to create HTTPS server: ${e.message}")
-                          Toast.makeText(context, "Failed to start secure HTTPS server: ${e.message}", Toast.LENGTH_LONG).show()
-                      }
-                      return@launch
-                  }
-                  onLog("Server started on port $streamPort (${if (certificatePath != null) "HTTPS" else "HTTP"})")
+                  onLog("Server started on port $streamPort (${if (useHttps) "HTTPS" else "HTTP"})")
                   // Clear the starting flag now that server is running
                   synchronized(this@StreamingServerHelper) {
                       isStarting = false
@@ -354,123 +385,126 @@ class StreamingServerHelper(
             if (requestParts.size < 2) return
             val uri = requestParts[1]
 
-            val secureStorage = SecureStorage(context)
-            val rawUsername = secureStorage.getSecureString(SecureStorage.KEY_USERNAME, "") ?: ""
-            val rawPassword = secureStorage.getSecureString(SecureStorage.KEY_PASSWORD, "") ?: ""
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            val useAuth = prefs.getBoolean("use_auth", true)
 
-            // SECURITY: Authentication is now MANDATORY for all connections
-            // Validate stored credentials - require both username and password
-            val username = InputValidator.validateAndSanitizeUsername(rawUsername)
-            val password = InputValidator.validateAndSanitizePassword(rawPassword)
+            if (useAuth) {
+                val secureStorage = SecureStorage(context)
+                val rawUsername = secureStorage.getSecureString(SecureStorage.KEY_USERNAME, "") ?: ""
+                val rawPassword = secureStorage.getSecureString(SecureStorage.KEY_PASSWORD, "") ?: ""
 
-            if (username == null || password == null || username.isEmpty() || password.isEmpty()) {
-                // CRITICAL: No valid credentials configured - reject all connections
-                recordFailedAttempt(clientIp)
-                writer.print("HTTP/1.1 403 Forbidden\r\n")
-                writer.print("Content-Type: text/plain\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print("SECURITY ERROR: Authentication credentials not properly configured.\r\n")
-                writer.print("Configure username and password in app settings.\r\n")
-                writer.flush()
-                socket.close()
-                onLog("SECURITY: Connection rejected - authentication credentials not configured")
-                return
-            }
+                // Validate stored credentials - require both username and password
+                val username = InputValidator.validateAndSanitizeUsername(rawUsername)
+                val password = InputValidator.validateAndSanitizePassword(rawPassword)
 
-            // Read HTTP headers
-            val headers = mutableListOf<String>()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                if (line.isNullOrEmpty()) break
-                headers.add(line!!)
-            }
-
-            // SECURITY: Require Basic Authentication header for all requests
-            // Parse headers in a robust, case-insensitive way (RFC 7230: header field names are case-insensitive)
-            val authHeaderPair = headers.mapNotNull { hdr ->
-                val idx = hdr.indexOf(":")
-                if (idx == -1) return@mapNotNull null
-                val name = hdr.substring(0, idx).trim()
-                val value = hdr.substring(idx + 1).trim()
-                name to value
-            }.find { (name, value) ->
-                name.equals("Authorization", ignoreCase = true) && value.startsWith("Basic ", ignoreCase = true)
-            }
-
-            if (authHeaderPair == null) {
-                // Rate limiting ONLY applies to unauthenticated requests
-                if (isRateLimited(clientIp)) {
-                    writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                    writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for unauthenticated
+                if (username == null || password == null || username.isEmpty() || password.isEmpty()) {
+                    // CRITICAL: No valid credentials configured - reject all connections
+                    recordFailedAttempt(clientIp)
+                    writer.print("HTTP/1.1 403 Forbidden\r\n")
+                    writer.print("Content-Type: text/plain\r\n")
                     writer.print("Connection: close\r\n\r\n")
+                    writer.print("SECURITY ERROR: Authentication credentials not properly configured.\r\n")
+                    writer.print("Configure username and password in app settings.\r\n")
                     writer.flush()
                     socket.close()
-                    onLog("SECURITY: Rate limited unauthenticated request from $clientIp")
-                    Thread.sleep(100)
+                    onLog("SECURITY: Connection rejected - authentication credentials not configured")
                     return
                 }
-                recordFailedAttempt(clientIp)
-                writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                writer.print("WWW-Authenticate: Basic realm=\"Android IP Camera\"\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                writer.flush()
-                socket.close()
-                return
-            }
 
-            val authValue = authHeaderPair.second
-            val providedAuthEncoded = authValue.substringAfter("Basic ", "")
-            val providedAuth = try {
-                val decoded = Base64.decode(providedAuthEncoded, Base64.DEFAULT)
-                String(decoded)
-            } catch (e: IllegalArgumentException) {
-                // Malformed base64
-                if (isRateLimited(clientIp)) {
-                    writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                    writer.print("Retry-After: 30\r\n")
+                // Read HTTP headers
+                val headers = mutableListOf<String>()
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    if (line.isNullOrEmpty()) break
+                    headers.add(line!!)
+                }
+
+                // SECURITY: Require Basic Authentication header for all requests
+                // Parse headers in a robust, case-insensitive way (RFC 7230: header field names are case-insensitive)
+                val authHeaderPair = headers.mapNotNull { hdr ->
+                    val idx = hdr.indexOf(":")
+                    if (idx == -1) return@mapNotNull null
+                    val name = hdr.substring(0, idx).trim()
+                    val value = hdr.substring(idx + 1).trim()
+                    name to value
+                }.find { (name, value) ->
+                    name.equals("Authorization", ignoreCase = true) && value.startsWith("Basic ", ignoreCase = true)
+                }
+
+                if (authHeaderPair == null) {
+                    // Rate limiting ONLY applies to unauthenticated requests
+                    if (isRateLimited(clientIp)) {
+                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
+                        writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for unauthenticated
+                        writer.print("Connection: close\r\n\r\n")
+                        writer.flush()
+                        socket.close()
+                        onLog("SECURITY: Rate limited unauthenticated request from $clientIp")
+                        Thread.sleep(100)
+                        return
+                    }
+                    recordFailedAttempt(clientIp)
+                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
+                    writer.print("WWW-Authenticate: Basic realm=\"Android IP Camera\"\r\n")
                     writer.print("Connection: close\r\n\r\n")
+                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
                     writer.flush()
                     socket.close()
-                    onLog("SECURITY: Rate limited malformed auth attempt from $clientIp")
-                    Thread.sleep(100)
                     return
                 }
-                recordFailedAttempt(clientIp)
-                writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                writer.flush()
-                socket.close()
-                onLog("SECURITY: Failed authentication attempt from $clientIp (malformed base64)")
-                return
-            }
 
-            if (providedAuth != "$username:$password") {
-                // Rate limiting ONLY applies to failed authentication attempts
-                if (isRateLimited(clientIp)) {
-                    writer.print("HTTP/1.1 429 Too Many Requests\r\n")
-                    writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for failed auth
+                val authValue = authHeaderPair.second
+                val providedAuthEncoded = authValue.substringAfter("Basic ", "")
+                val providedAuth = try {
+                    val decoded = Base64.decode(providedAuthEncoded, Base64.DEFAULT)
+                    String(decoded)
+                } catch (e: IllegalArgumentException) {
+                    // Malformed base64
+                    if (isRateLimited(clientIp)) {
+                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
+                        writer.print("Retry-After: 30\r\n")
+                        writer.print("Connection: close\r\n\r\n")
+                        writer.flush()
+                        socket.close()
+                        onLog("SECURITY: Rate limited malformed auth attempt from $clientIp")
+                        Thread.sleep(100)
+                        return
+                    }
+                    recordFailedAttempt(clientIp)
+                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
                     writer.print("Connection: close\r\n\r\n")
+                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
                     writer.flush()
                     socket.close()
-                    onLog("SECURITY: Rate limited failed auth attempt from $clientIp")
-                    Thread.sleep(100)
+                    onLog("SECURITY: Failed authentication attempt from $clientIp (malformed base64)")
                     return
                 }
-                recordFailedAttempt(clientIp)
-                writer.print("HTTP/1.1 401 Unauthorized\r\n")
-                writer.print("Connection: close\r\n\r\n")
-                writer.print("Unauthorized. Check username and password in the app settings.\r\n")
-                writer.flush()
-                socket.close()
-                onLog("SECURITY: Failed authentication attempt from $clientIp")
-                return
+
+                if (providedAuth != "$username:$password") {
+                    // Rate limiting ONLY applies to failed authentication attempts
+                    if (isRateLimited(clientIp)) {
+                        writer.print("HTTP/1.1 429 Too Many Requests\r\n")
+                        writer.print("Retry-After: 30\r\n") // Reduced to 30 seconds for failed auth
+                        writer.print("Connection: close\r\n\r\n")
+                        writer.flush()
+                        socket.close()
+                        onLog("SECURITY: Rate limited failed auth attempt from $clientIp")
+                        Thread.sleep(100)
+                        return
+                    }
+                    recordFailedAttempt(clientIp)
+                    writer.print("HTTP/1.1 401 Unauthorized\r\n")
+                    writer.print("Connection: close\r\n\r\n")
+                    writer.print("Unauthorized. Check username and password in the app settings.\r\n")
+                    writer.flush()
+                    socket.close()
+                    onLog("SECURITY: Failed authentication attempt from $clientIp")
+                    return
+                }
             }
 
             // Handle Control UI and Commands
             if (uri == "/" || uri == "") {
-                val prefs = PreferenceManager.getDefaultSharedPreferences(context)
                 val curCamera = prefs.getString("last_camera_facing", "back") ?: "back"
                 val curResolution = prefs.getString("camera_resolution", "low") ?: "low"
                 val curZoom = prefs.getString("camera_zoom", "1.0") ?: "1.0"

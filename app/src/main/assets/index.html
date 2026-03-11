@@ -47,6 +47,12 @@
         padding: 20px;
         border-left: 1px solid #333;
         overflow-y: auto;
+        transition: transform 0.3s ease, margin-right 0.3s ease;
+      }
+
+      .controls-panel.hidden {
+        transform: translateX(100%);
+        margin-right: -350px;
       }
 
       .btn {
@@ -141,6 +147,12 @@
           border-left: none;
           border-top: 1px solid #333;
         }
+
+        .controls-panel.hidden {
+          transform: translateY(100%);
+          margin-right: 0;
+          margin-bottom: -45vh;
+        }
       }
     </style>
   </head>
@@ -148,6 +160,7 @@
     <div class='header'>
       <h2 style='margin:0;font-size:18px;'>Android IP Camera</h2>
       <div>
+        <button id='togglePanelBtn' class='btn' onclick='togglePanel()'>Settings ⚙️</button>
         <button id='fitBtn' class='btn active' onclick='setView("fit")'>Fit Screen</button>
         <button id='origBtn' class='btn' onclick='setView("original")'>Original Size</button>
       </div>
@@ -159,7 +172,7 @@
         <audio id="audioEl" preload="none" muted></audio>
       </div>
 
-      <div class='controls-panel'>
+      <div class='controls-panel hidden' id='controlsPanel'>
 
         <div class='setting-group'>
           <h3>Settings</h3>
@@ -505,6 +518,18 @@
           viewMode = 'original';
         }
         applyCanvasSize(targetCanvasSize(lastDrawn));
+      }
+
+      function togglePanel() {
+        const panel = document.getElementById('controlsPanel');
+        const btn = document.getElementById('togglePanelBtn');
+        panel.classList.toggle('hidden');
+        btn.classList.toggle('active');
+
+        // Give time for transition before recalculating canvas size
+        setTimeout(() => {
+          applyCanvasSize(targetCanvasSize(lastDrawn));
+        }, 300);
       }
     </script>
   </body>

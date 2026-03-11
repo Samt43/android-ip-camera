@@ -3,23 +3,41 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <PreferenceCategory
         android:title="Authentication">
+        <SwitchPreferenceCompat
+            android:key="use_auth"
+            android:title="Use Authentication"
+            android:summary="Require username and password to access the stream"
+            android:defaultValue="true" />
         <EditTextPreference
             android:key="username"
             android:title="Username"
             android:defaultValue=""
-            android:singleLine="true" />
+            android:singleLine="true"
+            android:dependency="use_auth" />
         <EditTextPreference
             android:key="password"
             android:title="Password"
             android:defaultValue=""
             android:inputType="textPassword"
-            android:singleLine="true" />
+            android:singleLine="true"
+            android:dependency="use_auth" />
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="Certificate Settings">
+    <PreferenceCategory android:title="Security Settings">
+        <SwitchPreferenceCompat
+            android:key="use_https"
+            android:title="Use HTTPS Encryption"
+            android:summary="Enable/disable TLS encryption for the stream"
+            android:defaultValue="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Certificate Settings"
+        android:dependency="use_https">
         <Preference
             android:key="certificate_path"
-            android:title="Custom TLS Certificate" android:summary="Select your own certificate" android:persistent="true" />
+            android:title="Custom TLS Certificate"
+            android:summary="Select your own certificate"
+            android:persistent="true" />
         <EditTextPreference
             android:key="certificate_password"
             android:title="Certificate Password"

@@ -274,21 +274,27 @@ class StreamingService : LifecycleService() {
 
     fun startStreamingServer() {
         try {
-            // Initialize Default Certificate Logic
-            val secureStorage = SecureStorage(this)
             val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+            val useHttps = prefs.getBoolean("use_https", true)
 
-            if (CertificateHelper.certificateExists(this)) {
-                val existingCertPassword = secureStorage.getSecureString(SecureStorage.KEY_CERT_PASSWORD, null)
-                if (existingCertPassword.isNullOrEmpty()) {
-                    val certFile = File(filesDir, "personal_certificate.p12")
-                    if (certFile.exists()) certFile.delete()
-                    generateCertificateAndStart()
+            if (useHttps) {
+                // Initialize Default Certificate Logic
+                val secureStorage = SecureStorage(this)
+
+                if (CertificateHelper.certificateExists(this)) {
+                    val existingCertPassword = secureStorage.getSecureString(SecureStorage.KEY_CERT_PASSWORD, null)
+                    if (existingCertPassword.isNullOrEmpty()) {
+                        val certFile = File(filesDir, "personal_certificate.p12")
+                        if (certFile.exists()) certFile.delete()
+                        generateCertificateAndStart()
+                    } else {
+                        initServer()
+                    }
                 } else {
-                    initServer()
+                    generateCertificateAndStart()
                 }
             } else {
-                generateCertificateAndStart()
+                initServer()
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error starting server: ${e.message}")
@@ -342,7 +348,9 @@ class StreamingService : LifecycleService() {
             )
         }
         streamingServerHelper?.startStreamingServer()
-        Log.i(TAG, "Requested HTTPS server start on port $STREAM_PORT")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        val useHttps = prefs.getBoolean("use_https", true)
+        Log.i(TAG, "Requested ${if (useHttps) "HTTPS" else "HTTP"} server start on port $STREAM_PORT")
     }
 
     private fun launchMain(block: () -> Unit) {
